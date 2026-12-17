@@ -59,6 +59,17 @@ LEAN = True
 # arrives
 STOP_BEFORE_SEC = 90
 CATALOG_TIMEOUT_SEC = 30
+# Relaunch Pi this many times if it exits early without a final message, as
+# long as at least MIN_RESUME_SEC remain before the deadline.
+MAX_RESUMES = 3
+MIN_RESUME_SEC = 600
+RESUME_NOTE = (
+    "\n\n---\nNOTE: An earlier run on this task was interrupted before it"
+    " finished. Its work may already be on disk: first inspect the working"
+    " directory, the deliverable paths, and any notes you left (for example"
+    " /tmp/agent_notes.md), reuse what is correct, then complete every"
+    " deliverable and end with the final summary."
+)
 # Pi settings: retry failed requests up to 8 times with exponential backoff
 # from 2 s to 60 s (~4 minutes total, versus Pi's 14 s default), set a 1-hour
 # HTTP idle timeout so long max-effort thinking is not cut off at 5 minutes,
@@ -246,6 +257,10 @@ class Run:
       )
     elif kind in ("auto_retry_start", "compaction_start"):
       await self.session.log(f"pi: {kind} {json.dumps(event)[:300]}")
+    elif kind in ("compaction_end", "auto_retry_end"):
+      brief = {k: event.get(k) for k in ("reason", "aborted", "errorMessage",
+                                         "success", "finalError")}
+      await self.session.log(f"pi: {kind} {json.dumps(brief)[:500]}")
 
   async def on_line(self, line: bytes) -> None:
     """Parses a raw stdout line from Pi as JSON and forwards it to `on_event`.
@@ -261,12 +276,56 @@ class Run:
       await self.on_event(event)
 
 
+def argv(name: str, model: str, system_note: str) -> list[str]:
+  """Returns the Pi command line for one headless run."""
+  return [
+      PI,
+      "--print",
+      "--mode",
+      "json",
+      "--no-session",
+      "-nc",
+      "-ns",
+      "-np",
+      "-na",
+      "-e",
+      str(HERE / "task-tools.ts"),
+      *(["-e", str(HERE / "lean.ts")] if LEAN else []),
+      "--provider",
+      name,
+      "--model",
+      model,
+      "--thinking",
+      THINKING,
+      "--append-system-prompt",
+      system_note,
+  ]
+
+
+def should_resume(
+    done: taskbridge.Finished, session: taskbridge.Session, attempt: int
+) -> bool:
+  """Whether to relaunch Pi after a run that ended without finishing.
+
+  Pi can exit mid-task (for example when auto-compaction fails), leaving no
+  final message. If enough time remains, a fresh run picks up from the files
+  already on disk instead of forfeiting the task.
+  """
+  if done.stopped or attempt >= MAX_RESUMES:
+    return False
+  if session.final_message:
+    return False
+  left = session.time_left()
+  return left is None or left > MIN_RESUME_SEC
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs Pi on a single task and returns the final response.
 
   Creates an isolated temporary agent home, configures tools and MCP servers to
   communicate through `taskbridge.Relay`, and feeds the task instruction on
-  standard input.
+  standard input. If Pi exits early without a final message, it is relaunched
+  (up to `MAX_RESUMES` times) with a note to continue from the work on disk.
 
   Args:
     session: Active task session.
@@ -301,39 +360,30 @@ async def solve(session: taskbridge.Session) -> str:
       name, model = await asyncio.to_thread(
           configure, agent_dir, relay, session, env
       )
-      argv = [
-          PI,
-          "--print",
-          "--mode",
-          "json",
-          "--no-session",
-          "-nc",
-          "-ns",
-          "-np",
-          "-na",
-          "-e",
-          str(HERE / "task-tools.ts"),
-          *(["-e", str(HERE / "lean.ts")] if LEAN else []),
-          "--provider",
-          name,
-          "--model",
-          model,
-          "--thinking",
-          THINKING,
-          "--append-system-prompt",
-          note(session),
-      ]
       run = Run(session, model)
-      done = await taskbridge.run_process(
-          argv,
-          session,
-          env=env,
-          cwd=str(work),
-          on_line=run.on_line,
-          stdin=session.instruction.encode(),
-          stop_before_sec=STOP_BEFORE_SEC,
-          log_prefix="pi: ",
-      )
+      prompt = session.instruction
+      attempt = 0
+      while True:
+        done = await taskbridge.run_process(
+            argv(name, model, note(session)),
+            session,
+            env=env,
+            cwd=str(work),
+            on_line=run.on_line,
+            stdin=prompt.encode(),
+            stop_before_sec=STOP_BEFORE_SEC,
+            log_prefix="pi: ",
+        )
+        await session.log(
+            f"pi: exited code={done.code} stopped={done.stopped}"
+            f" replies={run.replies} final={bool(session.final_message)}"
+            f" stderr_tail={done.stderr[-600:]!r}"
+        )
+        if not run.replies or not should_resume(done, session, attempt):
+          break
+        attempt += 1
+        await session.log(f"pi: resuming after early exit (attempt {attempt})")
+        prompt = session.instruction + RESUME_NOTE
   if not run.replies:
     raise RuntimeError(
         f"pi exited with {done.code} before the model answered:"
