@@ -58,3 +58,33 @@ test("stubOldResults drops old images", () => {
 	assert.equal((out[1] as any).content[0].type, "text");
 	assert.match((out[1] as any).content[0].text, /image/);
 });
+
+import { CHECKPOINTS, MAX_NUDGES, checkpointPrompt, dueCheckpoint, lastAssistantText, settleAction } from "./lean-core.ts";
+
+test("lastAssistantText reads the newest assistant text and ignores tool calls", () => {
+	const msgs = [
+		{ role: "assistant", content: [{ type: "text", text: "old" }] },
+		user,
+		{ role: "assistant", content: [{ type: "toolCall", name: "bash" }] },
+	];
+	assert.equal(lastAssistantText(msgs), "");
+	assert.equal(lastAssistantText([...msgs, { role: "assistant", content: [{ type: "text", text: " done " }] }]), "done");
+	assert.equal(lastAssistantText([user]), "");
+});
+
+test("settleAction nudges empty or failed replies, verifies once, then settles", () => {
+	assert.equal(settleAction({ text: "", outcome: "completed", verified: false, nudges: 0 }), "nudge");
+	assert.equal(settleAction({ text: "x", outcome: "error", verified: true, nudges: 0 }), "nudge");
+	assert.equal(settleAction({ text: "", outcome: "completed", verified: false, nudges: MAX_NUDGES }), "settle");
+	assert.equal(settleAction({ text: "x", outcome: "completed", verified: false, nudges: 0 }), "verify");
+	assert.equal(settleAction({ text: "x", outcome: "completed", verified: true, nudges: 0 }), "settle");
+	assert.equal(settleAction({ text: "", outcome: "aborted", verified: false, nudges: 0 }), "settle");
+});
+
+test("dueCheckpoint fires each checkpoint once and skips to the newest one passed", () => {
+	assert.equal(dueCheckpoint(0.1, 0), -1);
+	assert.equal(dueCheckpoint(0.4, 0), 0);
+	assert.equal(dueCheckpoint(0.4, 1), -1);
+	assert.equal(dueCheckpoint(0.85, 1), CHECKPOINTS.length - 1);
+	assert.match(checkpointPrompt(0.6, 120), /60% .* 120 minutes/);
+});

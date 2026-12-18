@@ -39,6 +39,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any
 
 import taskbridge
@@ -61,7 +62,7 @@ STOP_BEFORE_SEC = 90
 CATALOG_TIMEOUT_SEC = 30
 # Relaunch Pi this many times if it exits early without a final message, as
 # long as at least MIN_RESUME_SEC remain before the deadline.
-MAX_RESUMES = 3
+MAX_RESUMES = 1
 MIN_RESUME_SEC = 600
 RESUME_NOTE = (
     "\n\n---\nNOTE: An earlier run on this task was interrupted before it"
@@ -91,7 +92,10 @@ COMPAT = {
     "supportsMidConvoToolChanges": False,
 }
 # A model pi's catalog does not know gets these limits; tune them for yours.
-UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 16384}
+# Neon thinks at xhigh by default; 16k output tokens let thinking eat the reply
+# ("stream ended without a finish reason"), and a 128k window forced frequent
+# compactions whose summaries failed the same way.
+UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 262144, "maxTokens": 32768}
 NOTE = (
     "You are working on an engineering task. Your tools act on the task's Linux"
     " container, whose working directory is {workdir}; it has no internet"
@@ -360,6 +364,13 @@ async def solve(session: taskbridge.Session) -> str:
       name, model = await asyncio.to_thread(
           configure, agent_dir, relay, session, env
       )
+      left = session.time_left()
+      start_ms = int(time.time() * 1000)
+      env["PLE_START_MS"] = str(start_ms)
+      if left is not None:
+        env["PLE_DEADLINE_MS"] = str(
+            start_ms + int(max(0.0, left - STOP_BEFORE_SEC) * 1000)
+        )
       run = Run(session, model)
       prompt = session.instruction
       attempt = 0

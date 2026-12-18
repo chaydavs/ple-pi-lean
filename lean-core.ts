@@ -88,3 +88,48 @@ export function stubOldResults(messages: Message[], options: StubOptions = STUB_
 		return hasImage(message) || textLength(message) > options.minChars ? stub(message) : message;
 	});
 }
+
+/** Sent when the model's reply was empty or failed, so the run does not end mid-task. */
+export const CONTINUE_PROMPT = `Your last reply was empty or failed. Continue the task from where you are: if any deliverable is missing or incomplete, write it now; otherwise reply with the final summary.`;
+/** At most this many continue nudges per run, so a model that keeps failing cannot loop forever. */
+export const MAX_NUDGES = 6;
+/** Fractions of the time budget at which the agent is reminded to put deliverables on disk. */
+export const CHECKPOINTS = [0.35, 0.6, 0.8];
+
+export type SettleAction = "nudge" | "verify" | "settle";
+
+/** Text of the newest assistant message in `messages`, or "" if it has none. */
+export function lastAssistantText(messages: readonly { role: string; content?: unknown }[]): string {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i];
+		if (m.role !== "assistant") continue;
+		const blocks = Array.isArray(m.content) ? (m.content as { type?: string; text?: string }[]) : [];
+		return blocks
+			.filter((b) => b.type === "text" && typeof b.text === "string")
+			.map((b) => b.text as string)
+			.join("\n")
+			.trim();
+	}
+	return "";
+}
+
+/** What to do when the agent tries to stop: keep it going, ask it to verify once, or let it finish. */
+export function settleAction(state: { text: string; outcome: string; verified: boolean; nudges: number }): SettleAction {
+	if (state.outcome === "aborted") return "settle";
+	const failed = state.outcome !== "completed" || state.text === "";
+	if (failed) return state.nudges < MAX_NUDGES ? "nudge" : "settle";
+	return state.verified ? "settle" : "verify";
+}
+
+/** Index of the newest checkpoint passed at `fraction` of the budget beyond `fired` checkpoints, or -1. */
+export function dueCheckpoint(fraction: number, fired: number, checkpoints: readonly number[] = CHECKPOINTS): number {
+	let due = -1;
+	for (let i = fired; i < checkpoints.length; i++) if (fraction >= checkpoints[i]) due = i;
+	return due;
+}
+
+/** Reminder sent at a time checkpoint. */
+export function checkpointPrompt(fraction: number, minutesLeft: number): string {
+	const used = Math.round(fraction * 100);
+	return `Time check: about ${used}% of your time is used and about ${minutesLeft} minutes remain. Stop exploring and make sure every deliverable exists on disk now, complete and in the required format, even if some inputs are approximate (state those assumptions). Then refine only what matters most.`;
+}
